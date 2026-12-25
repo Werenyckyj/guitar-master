@@ -63,23 +63,7 @@ import {
 } from 'lucide-react';
 
 // ============================================================================
-// 0. LOGIN / LOGOUT HELPERS
-// ============================================================================
-
-const googleProvider = firebaseApp ? new GoogleAuthProvider() : null;
-
-const loginWithGoogle = () => {
-  if (!auth || !googleProvider) return;
-  return signInWithPopup(auth, googleProvider);
-};
-
-const logoutUser = () => {
-  if (!auth) return;
-  return signOut(auth);
-};
-
-// ============================================================================
-// 1. FIREBASE INITIALIZATION (OUTSIDE COMPONENT)
+// 1. FIREBASE INITIALIZATION & AUTH HELPERS (OUTSIDE COMPONENT)
 // ============================================================================
 const firebaseConfig = import.meta.env.VITE_FIREBASE_API_KEY
   ? {
@@ -94,7 +78,19 @@ const firebaseConfig = import.meta.env.VITE_FIREBASE_API_KEY
 const firebaseApp = firebaseConfig ? initializeApp(firebaseConfig) : null;
 const auth = firebaseApp ? getAuth(firebaseApp) : null;
 const db = firebaseApp ? getFirestore(firebaseApp) : null;
-const appId = import.meta.env.VITE_APP_ID || 'guitar-master';
+const appId = import.meta.env.VITE_APP_ID || 'fretflow-prod';
+
+const googleProvider = firebaseApp ? new GoogleAuthProvider() : null;
+
+const loginWithGoogle = () => {
+  if (!auth || !googleProvider) return;
+  return signInWithPopup(auth, googleProvider);
+};
+
+const logoutUser = () => {
+  if (!auth) return;
+  return signOut(auth);
+};
 
 // ============================================================================
 // 2. INDEXEDDB PERSISTENCE LAYER FOR BINARY BLOBS (AUDIO, VIDEO, PDF)
