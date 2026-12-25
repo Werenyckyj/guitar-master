@@ -2737,28 +2737,46 @@ export default function App() {
     setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 3400);
   }, []);
 
-  // 1) Firebase Auth Effect
   useEffect(() => {
-    if (!auth) return;
-    const initAuth = async () => {
-      try {
-        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
-          await onAuthStateChanged(auth, setUser);
-        }
-      } catch (err) {
-        console.error('Auth error:', err);
-        setCloudStatus('offline');
-      }
-    };
-    initAuth();
+    if (!auth) {
+      setCloudStatus('offline');
+      return;
+    }
+
     const unsub = onAuthStateChanged(auth, (u) => {
       setUser(u);
+      if (u) {
+        setCloudStatus('connecting');
+      } else {
+        seededRef.current = false;
+        setCloudStatus('signed-out');
+        setSongs(getStarterSongs());
+        setSessions([]);
+        setXp(0);
+      }
     });
+
     return () => unsub();
   }, []);
 
+  const handleGoogleLogin = async () => {
+    try {
+      await loginWithGoogle();
+      showToast('Signed in with Google');
+    } catch (err) {
+      console.error('Google login error:', err);
+      showToast(`Login failed: ${err.code || err.message}`);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await logoutUser();
+      showToast('Signed out');
+    } catch (err) {
+      console.error('Logout error:', err);
+    }
+  };
   // 2) Firestore Data Listeners (Guarded by user)
   useEffect(() => {
     if (!user || !db) return;
@@ -3124,26 +3142,53 @@ export default function App() {
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowStorageModal(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#0c0d10] border border-[#252936] text-xs font-medium text-zinc-300 hover:border-zinc-500 transition-colors"
-              title="Cloud Sync & Local Media Storage"
-            >
-              <Cloud
-                size={14}
-                className={
-                  cloudStatus === 'synced'
-                    ? 'text-emerald-400'
-                    : cloudStatus === 'connecting'
-                    ? 'text-amber-400 animate-pulse'
-                    : 'text-zinc-500'
-                }
-              />
-              <span className="hidden lg:inline">
-                {cloudStatus === 'synced' ? 'Synced' : cloudStatus === 'connecting' ? 'Syncing' : 'Local'}
-              </span>
-            </button>
+            {auth && !user ? (
+              <button
+                type="button"
+                onClick={handleGoogleLogin}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold transition-colors"
+                title="Sign in with Google to sync across devices"
+              >
+                Sign in with Google
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowStorageModal(true)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#0c0d10] border border-[#252936] text-xs font-medium text-zinc-300 hover:border-zinc-500 transition-colors"
+                  title={user?.email ? `Signed in as ${user.email}` : 'Cloud Sync & Local Media Storage'}
+                >
+                  <Cloud
+                    size={14}
+                    className={
+                      cloudStatus === 'synced'
+                        ? 'text-emerald-400'
+                        : cloudStatus === 'connecting'
+                        ? 'text-amber-400 animate-pulse'
+                        : 'text-zinc-500'
+                    }
+                  />
+                  <span className="hidden lg:inline">
+                    {cloudStatus === 'synced'
+                      ? user?.displayName?.split(' ')[0] || 'Synced'
+                      : cloudStatus === 'connecting'
+                      ? 'Syncing'
+                      : 'Local'}
+                  </span>
+                </button>
+                {user && (
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="px-2.5 py-1.5 rounded-xl bg-[#0c0d10] border border-[#252936] text-xs text-zinc-400 hover:text-red-400 hover:border-red-500/40 transition-colors"
+                    title={`Sign out (${user.email})`}
+                  >
+                    Sign out
+                  </button>
+                )}
+              </>
+            )}
           </div>
         </div>
       </header>
