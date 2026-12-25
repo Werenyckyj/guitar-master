@@ -77,7 +77,9 @@ const firebaseConfig = import.meta.env.VITE_FIREBASE_API_KEY
   : null;
 const firebaseApp = firebaseConfig ? initializeApp(firebaseConfig) : null;
 const auth = firebaseApp ? getAuth(firebaseApp) : null;
-const db = firebaseApp ? getFirestore(firebaseApp) : null;
+const db = firebaseApp
+  ? getFirestore(firebaseApp, import.meta.env.VITE_FIREBASE_DATABASE_ID || 'guitar-master-db')
+  : null;
 const appId = import.meta.env.VITE_APP_ID || 'fretflow-prod';
 
 const googleProvider = firebaseApp ? new GoogleAuthProvider() : null;
@@ -2789,16 +2791,6 @@ export default function App() {
       songsCol,
       (snap) => {
         setCloudStatus('synced');
-        if (snap.empty && !seededRef.current) {
-          seededRef.current = true;
-          const starters = getStarterSongs();
-          starters.forEach((s) => {
-            setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'songs', s.id), s).catch(() => {});
-          });
-          setSongs(starters);
-          return;
-        }
-        seededRef.current = true;
         setSongs(snap.docs.map((d) => d.data()));
       },
       (err) => {
@@ -2991,26 +2983,51 @@ export default function App() {
     }
   };
 
-  const handleSaveSong = async (savedSong) => {
-    await persistSong(savedSong);
+const handleSaveSong = async (savedSong) => {
+    setSongs((prev) => {
+      const exists = prev.some((s) => s.id === savedSong.id);
+      return exists
+        ? prev.map((s) => (s.id === savedSong.id ? savedSong : s))
+        : [savedSong, ...prev];
+    });
     setEditingSong(null);
-    showToast(`Saved "${savedSong.title}".`);
+
+    try {
+      await persistSong(savedSong);
+      showToast(`Saved "${savedSong.title}".`);
+    } catch (err) {
+      console.error('Save song error:', err);
+      showToast(`Save failed: ${err.code || err.message}`);
+    }
   };
 
   const handleDeleteSong = async (songId) => {
-    if (user && db) {
-      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'songs', songId));
-    } else {
-      setSongs((prev) => prev.filter((s) => s.id !== songId));
-    }
+    setSongs((prev) => prev.filter((s) => s.id !== songId));
     setEditingSong(null);
-    showToast('Song removed from library.');
+
+    try {
+      if (user && db) {
+        await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'songs', songId));
+      }
+      showToast('Song removed from library.');
+    } catch (err) {
+      console.error('Delete song error:', err);
+      showToast(`Delete failed: ${err.code || err.message}`);
+    }
   };
 
   const handleQuickSongPatch = async (songId, patch) => {
     const target = songs.find((s) => s.id === songId);
     if (!target) return;
-    await persistSong({ ...target, ...patch });
+    const updated = { ...target, ...patch };
+    setSongs((prev) => prev.map((s) => (s.id === songId ? updated : s)));
+
+    try {
+      await persistSong(updated);
+    } catch (err) {
+      console.error('Quick patch error:', err);
+      showToast(`Update failed: ${err.code || err.message}`);
+    }
   };
 
   // Filtered & sorted songs
