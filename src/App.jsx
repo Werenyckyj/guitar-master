@@ -83,16 +83,70 @@ const db = firebaseApp
 const appId = import.meta.env.VITE_APP_ID || 'fretflow-prod';
 
 const googleProvider = firebaseApp ? new GoogleAuthProvider() : null;
+if (googleProvider) {
+  googleProvider.addScope('https://www.googleapis.com/auth/drive.file');
+}
 
-const loginWithGoogle = () => {
-  if (!auth || !googleProvider) return;
-  return signInWithPopup(auth, googleProvider);
+const DRIVE_TOKEN_KEY = 'fretflow_drive_token';
+
+function getStoredDriveToken() {
+  try {
+    const raw = sessionStorage.getItem(DRIVE_TOKEN_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed.token || Date.now() > parsed.expiresAt) {
+      sessionStorage.removeItem(DRIVE_TOKEN_KEY);
+      return null;
+    }
+    return parsed.token;
+  } catch {
+    return null;
+  }
+}
+
+function saveDriveToken(token) {
+  if (!token) return;
+  // Access token Googlu platí ~60 min; ukládáme bezpečně na 50 min
+  sessionStorage.setItem(
+    DRIVE_TOKEN_KEY,
+    JSON.stringify({ token, expiresAt: Date.now() + 50 * 60 * 1000 })
+  );
+}
+
+function clearDriveToken() {
+  sessionStorage.removeItem(DRIVE_TOKEN_KEY);
+}
+
+const loginWithGoogle = async () => {
+  if (!auth || !googleProvider) return null;
+  const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (credential?.accessToken) {
+    saveDriveToken(credential.accessToken);
+  }
+  return result;
 };
 
 const logoutUser = () => {
+  clearDriveToken();
   if (!auth) return;
   return signOut(auth);
 };
+
+async function ensureDriveToken() {
+  const existing = getStoredDriveToken();
+  if (existing) return existing;
+  if (!auth || !googleProvider) {
+    throw new Error('Google Sign-In is not configured.');
+  }
+  const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error('Google Drive permission was not granted.');
+  }
+  saveDriveToken(credential.accessToken);
+  return credential.accessToken;
+}
 
 // ============================================================================
 // 2. INDEXEDDB PERSISTENCE LAYER FOR BINARY BLOBS (AUDIO, VIDEO, PDF)
@@ -182,6 +236,191 @@ const formatBytes = (bytes) => {
 };
 
 // ============================================================================
+// 2B. GOOGLE DRIVE SYNC HELPERS (PDF + AUDIO + VIDEO)
+// ============================================================================
+const driveFolderCache = {};
+const MULTIPART_LIMIT_BYTES = 4 * 1024 * 1024; // 4 MB (nad limit jde resumable upload)
+
+async function getOrCreateDriveFolder(token, folderName = 'FretFlow PDFs') {
+  if (driveFolderCache[folderName]) return driveFolderCache[folderName];
+
+  const escaped = folderName.replace(/'/g, "\\'");
+  const q = encodeURIComponent(
+    `name='${escaped}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
+  );
+  const searchRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (searchRes.status === 401) {
+    clearDriveToken();
+    throw new Error('DRIVE_TOKEN_EXPIRED');
+  }
+  if (!searchRes.ok) throw new Error(`Drive search failed (${searchRes.status})`);
+
+  const data = await searchRes.json();
+  if (data.files?.length > 0) {
+    driveFolderCache[folderName] = data.files[0].id;
+    return data.files[0].id;
+  }
+
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: folderName,
+      mimeType: 'application/vnd.google-apps.folder',
+    }),
+  });
+  if (createRes.status === 401) {
+    clearDriveToken();
+    throw new Error('DRIVE_TOKEN_EXPIRED');
+  }
+  if (!createRes.ok) throw new Error(`Drive folder creation failed (${createRes.status})`);
+
+  const folder = await createRes.json();
+  driveFolderCache[folderName] = folder.id;
+  return folder.id;
+}
+
+async function uploadFileToDrive(blob, { name, mimeType, folderName }, token) {
+  const folderId = await getOrCreateDriveFolder(token, folderName);
+  const cleanMime = (mimeType || blob.type || 'application/octet-stream').split(';')[0];
+  const metadata = {
+    name,
+    mimeType: cleanMime,
+    parents: [folderId],
+  };
+
+  // Menší soubory (PDF, krátké audio): jeden multipart požadavek
+  if (blob.size <= MULTIPART_LIMIT_BYTES) {
+    const boundary = `fretflow_${Date.now()}`;
+    const body = new Blob(
+      [
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
+        JSON.stringify(metadata),
+        `\r\n--${boundary}\r\nContent-Type: ${cleanMime}\r\n\r\n`,
+        blob,
+        `\r\n--${boundary}--`,
+      ],
+      { type: `multipart/related; boundary=${boundary}` }
+    );
+
+    const res = await fetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body,
+      }
+    );
+    if (res.status === 401) {
+      clearDriveToken();
+      throw new Error('DRIVE_TOKEN_EXPIRED');
+    }
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`Drive upload failed (${res.status}): ${txt}`);
+    }
+    return res.json();
+  }
+
+  // Větší soubory (video, delší audio): resumable upload bez 5 MB limitu
+  const initRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': cleanMime,
+        'X-Upload-Content-Length': String(blob.size),
+      },
+      body: JSON.stringify(metadata),
+    }
+  );
+  if (initRes.status === 401) {
+    clearDriveToken();
+    throw new Error('DRIVE_TOKEN_EXPIRED');
+  }
+  if (!initRes.ok) {
+    const txt = await initRes.text().catch(() => '');
+    throw new Error(`Drive upload init failed (${initRes.status}): ${txt}`);
+  }
+
+  const uploadUrl = initRes.headers.get('Location');
+  if (!uploadUrl) throw new Error('Drive did not return a resumable upload URL.');
+
+  const putRes = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': cleanMime },
+    body: blob,
+  });
+  if (putRes.status === 401) {
+    clearDriveToken();
+    throw new Error('DRIVE_TOKEN_EXPIRED');
+  }
+  if (!putRes.ok) {
+    const txt = await putRes.text().catch(() => '');
+    throw new Error(`Drive resumable PUT failed (${putRes.status}): ${txt}`);
+  }
+  return putRes.json();
+}
+
+async function downloadFileFromDrive(fileId, token, fallbackMime = 'application/octet-stream') {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (res.status === 401) {
+    clearDriveToken();
+    throw new Error('DRIVE_TOKEN_EXPIRED');
+  }
+  if (!res.ok) throw new Error(`Drive download failed (${res.status})`);
+  const rawBlob = await res.blob();
+  const mime = rawBlob.type || fallbackMime;
+  return new Blob([rawBlob], { type: mime });
+}
+
+async function deleteFileFromDrive(fileId, token) {
+  if (!fileId || !token) return;
+  await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  }).catch(() => {});
+}
+
+// Zkratky pro PDF (kompatibilní se SongDetailModal)
+const uploadPdfToDrive = (file, token) =>
+  uploadFileToDrive(
+    file,
+    { name: file.name, mimeType: file.type || 'application/pdf', folderName: 'FretFlow PDFs' },
+    token
+  );
+const downloadPdfFromDrive = (fileId, token) =>
+  downloadFileFromDrive(fileId, token, 'application/pdf');
+const deletePdfFromDrive = deleteFileFromDrive;
+
+// Zkratka pro audio/video záznamy z tréninků
+async function uploadRecordingToDrive(blob, mediaType, token) {
+  const cleanMime = (blob.type || (mediaType === 'video' ? 'video/webm' : 'audio/webm')).split(';')[0];
+  const ext = cleanMime.includes('mp4') ? 'mp4' : cleanMime.includes('ogg') ? 'ogg' : 'webm';
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const name = `fretflow_${mediaType}_${stamp}.${ext}`;
+  return uploadFileToDrive(
+    blob,
+    { name, mimeType: cleanMime, folderName: 'FretFlow Recordings' },
+    token
+  );
+}
+
+// ============================================================================
 // 3. GEMINI AI PRACTICE COACH API HELPER (MULTIMODAL + EXPONENTIAL BACKOFF)
 // ============================================================================
 const MAX_AI_MEDIA_BYTES = 12 * 1024 * 1024; // 12 MB safe limit for inlineData
@@ -242,9 +481,33 @@ async function requestAICoachFeedback({ logEntry, songTitles }) {
   let mediaSkippedReason = '';
 
   // Attach first recording if available and within safe size limit
+  // Attach first recording if available (local cache or Google Drive) and within safe size limit
   if (logEntry.media && logEntry.media.length > 0) {
     const firstMedia = logEntry.media[0];
-    const record = await getBlob(firstMedia.blobId);
+    const cacheKey = firstMedia.blobId || (firstMedia.driveFileId ? `drive_${firstMedia.driveFileId}` : null);
+    let record = cacheKey ? await getBlob(cacheKey) : null;
+
+    if (!record?.blob && firstMedia.driveFileId) {
+      const token = getStoredDriveToken();
+      if (token) {
+        try {
+          const fallbackMime = firstMedia.type === 'video' ? 'video/webm' : 'audio/webm';
+          const downloaded = await downloadFileFromDrive(firstMedia.driveFileId, token, fallbackMime);
+          if (cacheKey) {
+            await saveBlob(cacheKey, downloaded, { name: firstMedia.name || 'recording', type: downloaded.type });
+          }
+          record = { blob: downloaded };
+        } catch (err) {
+          console.warn('AI Coach could not fetch recording from Drive:', err);
+          mediaSkippedReason =
+            'Recording is on Google Drive, but Drive access expired. Open the recording once to refresh access, then re-run AI Coach.';
+        }
+      } else {
+        mediaSkippedReason =
+          'Recording is stored on Google Drive and not cached on this device yet. Play/load it once, then re-run AI Coach.';
+      }
+    }
+
     if (record?.blob) {
       if (record.blob.size <= MAX_AI_MEDIA_BYTES) {
         const base64Data = await blobToBase64(record.blob);
@@ -959,6 +1222,46 @@ function useAudioEngine() {
   };
 }
 
+async function savePracticeMedia(blob, mediaType) {
+  let driveFileId = null;
+  let driveName = '';
+
+  if (auth?.currentUser) {
+    try {
+      const token = getStoredDriveToken() || (await ensureDriveToken());
+      try {
+        const uploaded = await uploadRecordingToDrive(blob, mediaType, token);
+        driveFileId = uploaded.id;
+        driveName = uploaded.name;
+      } catch (err) {
+        if (err.message === 'DRIVE_TOKEN_EXPIRED') {
+          const fresh = await ensureDriveToken();
+          const uploaded = await uploadRecordingToDrive(blob, mediaType, fresh);
+          driveFileId = uploaded.id;
+          driveName = uploaded.name;
+        } else {
+          console.error('Drive recording upload error:', err);
+        }
+      }
+    } catch (authErr) {
+      console.warn('Drive auth skipped for recording, keeping local copy only:', authErr);
+    }
+  }
+
+  const blobId = driveFileId ? `drive_${driveFileId}` : `rec_${uid()}`;
+  await saveBlob(blobId, blob, { type: blob.type, mediaType, name: driveName });
+
+  return {
+    id: uid(),
+    blobId,
+    driveFileId,
+    type: mediaType, // 'audio' | 'video'
+    name: driveName || `${mediaType === 'video' ? 'Video' : 'Audio'} take`,
+    size: blob.size,
+    createdAt: Date.now(),
+  };
+}
+
 // ============================================================================
 // 6. REUSABLE UI HELPERS (STARS, AI FEEDBACK CARD, MEDIA PLAYER, RECORDER)
 // ============================================================================
@@ -1093,27 +1396,126 @@ function AICoachReportCard({ feedback, onRerun, isLoading }) {
 }
 
 function MediaAttachmentPlayer({ item, onDelete }) {
-  const [url, setUrl] = useState(null);
+  const [src, setSrc] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [needsAuth, setNeedsAuth] = useState(false);
+  const [error, setError] = useState('');
+  const objectUrlRef = useRef(null);
+
+  const setSafeSrc = useCallback((blob) => {
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    if (blob) {
+      const nextUrl = URL.createObjectURL(blob);
+      objectUrlRef.current = nextUrl;
+      setSrc(nextUrl);
+    } else {
+      setSrc(null);
+    }
+  }, []);
 
   useEffect(() => {
-    let objUrl = null;
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     let mounted = true;
-    getBlob(item.blobId)
-      .then((record) => {
-        if (mounted && record?.blob) {
-          objUrl = URL.createObjectURL(record.blob);
-          setUrl(objUrl);
+    setSafeSrc(null);
+    setError('');
+    setNeedsAuth(false);
+    setLoading(true);
+
+    const load = async () => {
+      const cacheKey = item.blobId || (item.driveFileId ? `drive_${item.driveFileId}` : null);
+
+      try {
+        if (cacheKey) {
+          const rec = await getBlob(cacheKey);
+          if (mounted && rec?.blob) {
+            setSafeSrc(rec.blob);
+            return;
+          }
         }
-      })
-      .finally(() => {
+
+        if (item.driveFileId) {
+          const token = getStoredDriveToken();
+          if (!token) {
+            if (mounted) setNeedsAuth(true);
+            return;
+          }
+
+          const fallbackMime = item.type === 'video' ? 'video/webm' : 'audio/webm';
+          const blob = await downloadFileFromDrive(item.driveFileId, token, fallbackMime);
+          if (cacheKey) {
+            await saveBlob(cacheKey, blob, {
+              type: blob.type,
+              mediaType: item.type,
+              name: item.name,
+            });
+          }
+          if (mounted) {
+            setSafeSrc(blob);
+          }
+        }
+      } catch (err) {
+        if (!mounted) return;
+        if (err.message === 'DRIVE_TOKEN_EXPIRED') {
+          setNeedsAuth(true);
+        } else {
+          console.error('Drive recording load error:', err);
+          setError('Failed to load recording from Google Drive.');
+        }
+      } finally {
         if (mounted) setLoading(false);
-      });
+      }
+    };
+
+    load();
     return () => {
       mounted = false;
-      if (objUrl) URL.revokeObjectURL(objUrl);
     };
-  }, [item.blobId]);
+  }, [item.blobId, item.driveFileId, item.type, item.name, setSafeSrc]);
+
+  const handleManualLoad = async () => {
+    if (!item.driveFileId) return;
+    setError('');
+    setLoading(true);
+    try {
+      const token = await ensureDriveToken();
+      const fallbackMime = item.type === 'video' ? 'video/webm' : 'audio/webm';
+      const blob = await downloadFileFromDrive(item.driveFileId, token, fallbackMime);
+      const cacheKey = item.blobId || `drive_${item.driveFileId}`;
+      await saveBlob(cacheKey, blob, {
+        type: blob.type,
+        mediaType: item.type,
+        name: item.name,
+      });
+      setNeedsAuth(false);
+      setSafeSrc(blob);
+    } catch (err) {
+      console.error('Manual Drive recording load error:', err);
+      setError(err.message || 'Could not load recording from Google Drive.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeleteClick = () => {
+    if (item.driveFileId) {
+      const token = getStoredDriveToken();
+      if (token) {
+        deleteFileFromDrive(item.driveFileId, token);
+      }
+    }
+    onDelete(item);
+  };
 
   return (
     <div className="bg-[#0c0d10] border border-[#252936] rounded-xl p-3 space-y-2">
@@ -1124,12 +1526,17 @@ function MediaAttachmentPlayer({ item, onDelete }) {
           ) : (
             <Mic size={15} className="text-emerald-400 shrink-0" />
           )}
-          <span className="text-xs font-medium text-zinc-200 truncate">{item.name}</span>
+          <span className="text-xs font-medium text-zinc-200 truncate">{item.name || 'Recording'}</span>
+          {item.driveFileId && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] shrink-0">
+              <Cloud size={10} /> Drive
+            </span>
+          )}
         </div>
         {onDelete && (
           <button
             type="button"
-            onClick={() => onDelete(item)}
+            onClick={handleDeleteClick}
             className="text-zinc-500 hover:text-red-400 p-1 rounded transition-colors"
             title="Delete recording"
           >
@@ -1137,14 +1544,41 @@ function MediaAttachmentPlayer({ item, onDelete }) {
           </button>
         )}
       </div>
+
       {loading ? (
-        <div className="text-xs text-zinc-500 py-2">Loading media...</div>
-      ) : !url ? (
-        <div className="text-xs text-zinc-500 py-1">Media stored on another device or cleared from browser.</div>
+        <div className="flex items-center gap-2 text-xs text-zinc-400 py-2">
+          <Loader2 size={14} className="animate-spin text-amber-400" />
+          <span>Loading media...</span>
+        </div>
+      ) : error ? (
+        <div className="space-y-2">
+          <p className="text-xs text-red-400">{error}</p>
+          {item.driveFileId && (
+            <button
+              type="button"
+              onClick={handleManualLoad}
+              className="px-3 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] text-zinc-200 text-xs font-medium"
+            >
+              Retry from Google Drive
+            </button>
+          )}
+        </div>
+      ) : needsAuth && !src ? (
+        <button
+          type="button"
+          onClick={handleManualLoad}
+          className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold transition-colors"
+        >
+          Load recording from Google Drive
+        </button>
+      ) : !src ? (
+        <div className="text-xs text-zinc-500 py-1">
+          Media stored on another device or cleared from browser.
+        </div>
       ) : item.type === 'video' ? (
-        <video src={url} controls className="w-full max-h-64 rounded-lg bg-black" />
+        <video src={src} controls className="w-full max-h-64 rounded-lg bg-black" />
       ) : (
-        <audio src={url} controls className="w-full h-10" />
+        <audio src={src} controls className="w-full h-10" />
       )}
     </div>
   );
@@ -1152,6 +1586,7 @@ function MediaAttachmentPlayer({ item, onDelete }) {
 
 function MediaRecorderWidget({ onAddMedia }) {
   const [recordingMode, setRecordingMode] = useState(null);
+  const [isSaving, setIsSaving] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
   const [devices, setDevices] = useState({ audio: [], video: [] });
@@ -1206,7 +1641,7 @@ function MediaRecorderWidget({ onAddMedia }) {
   const startRecording = async (mode) => {
     setErrorMsg('');
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setErrorMsg('Browser media recording is not supported here. Use "Upload Audio / Video" instead.');
+      setErrorMsg('Browser media recording is not supported here. Use "Upload Clip" instead.');
       return;
     }
     try {
@@ -1233,14 +1668,27 @@ function MediaRecorderWidget({ onAddMedia }) {
         const blob = new Blob(chunksRef.current, {
           type: mimeType || (mode === 'video' ? 'video/webm' : 'audio/webm'),
         });
-        const blobId = `media_${uid()}`;
-        const timestamp = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-        const name = `${mode === 'video' ? 'Video' : 'Audio'} Take (${timestamp})`;
-        await saveBlob(blobId, blob, { type: mode, name });
-        onAddMedia({ id: uid(), blobId, type: mode, name });
+        // Okamžitě uvolni kameru/mikrofon, než se soubor nahraje na Disk
         stopTracks();
         setRecordingMode(null);
         setElapsed(0);
+        setIsSaving(true);
+
+        try {
+          const timestamp = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+          const displayName = `${mode === 'video' ? 'Video' : 'Audio'} Take (${timestamp})`;
+          const saved = await savePracticeMedia(blob, mode);
+          onAddMedia({ ...saved, name: displayName });
+
+          if (auth?.currentUser && !saved.driveFileId) {
+            setErrorMsg('Saved locally only — Google Drive upload was skipped or token expired.');
+          }
+        } catch (err) {
+          console.error('Failed to save recording:', err);
+          setErrorMsg('Failed to save recording.');
+        } finally {
+          setIsSaving(false);
+        }
       };
 
       recorder.start();
@@ -1273,25 +1721,37 @@ function MediaRecorderWidget({ onAddMedia }) {
 
   const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    setErrorMsg('');
-    const isVideo = file.type.startsWith('video/');
-    const blobId = `media_${uid()}`;
-    await saveBlob(blobId, file, { type: isVideo ? 'video' : 'audio', name: file.name });
-    onAddMedia({
-      id: uid(),
-      blobId,
-      type: isVideo ? 'video' : 'audio',
-      name: file.name,
-    });
     e.target.value = '';
+    if (!file) return;
+
+    setErrorMsg('');
+    setIsSaving(true);
+    try {
+      const mode = file.type.startsWith('video/') ? 'video' : 'audio';
+      const saved = await savePracticeMedia(file, mode);
+      onAddMedia({ ...saved, name: file.name });
+
+      if (auth?.currentUser && !saved.driveFileId) {
+        setErrorMsg('Saved locally only — Google Drive upload was skipped or token expired.');
+      }
+    } catch (err) {
+      console.error('Failed to upload media clip:', err);
+      setErrorMsg('Failed to save uploaded clip.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const fmtTime = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 
   return (
     <div className="space-y-2.5">
-      {!recordingMode ? (
+      {isSaving ? (
+        <div className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300">
+          <Loader2 size={14} className="animate-spin shrink-0" />
+          <span>Saving & syncing recording to Google Drive...</span>
+        </div>
+      ) : !recordingMode ? (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -2029,6 +2489,7 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
                         item={m}
                         onDelete={async (item) => {
                           await deleteBlob(item.blobId);
+                          if (item.driveFileId) deleteFileFromDrive(item.driveFileId, getStoredDriveToken())
                           setSessionMedia((prev) => prev.filter((x) => x.id !== item.id));
                         }}
                       />
@@ -2256,7 +2717,7 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
 }
 
 // ============================================================================
-// 8. SONG DETAIL MODAL (WITH 0-5 STAR TIERS & INLINE PDF VIEWER)
+// 8. SONG DETAIL MODAL (WITH 0-5 STAR TIERS & GOOGLE DRIVE PDF SYNC)
 // ============================================================================
 function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
   const [draft, setDraft] = useState(() =>
@@ -2283,25 +2744,72 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
   const [pdfExpanded, setPdfExpanded] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const currentTier = draft.tiers[activeTier] || createDefaultTiers()[activeTier];
+  // Google Drive PDF sync states
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfError, setPdfError] = useState('');
+  const [needsDriveAuth, setNeedsDriveAuth] = useState(false);
+
+  const currentTier = draft.tiers?.[activeTier] || createDefaultTiers()[activeTier];
 
   useEffect(() => {
     let objUrl = null;
     let mounted = true;
     setPdfObjectUrl(null);
-    if (currentTier.pdfBlobId) {
-      getBlob(currentTier.pdfBlobId).then((rec) => {
+    setPdfError('');
+    setNeedsDriveAuth(false);
+
+    const loadPdf = async () => {
+      const cacheKey = currentTier.pdfBlobId || (currentTier.driveFileId ? `drive_${currentTier.driveFileId}` : null);
+
+      // 1) Try local IndexedDB cache first (instant & offline-friendly)
+      if (cacheKey) {
+        const rec = await getBlob(cacheKey);
         if (mounted && rec?.blob) {
           objUrl = URL.createObjectURL(rec.blob);
           setPdfObjectUrl(objUrl);
+          return;
         }
-      });
-    }
+      }
+
+      // 2) If not cached locally, try fetching from Google Drive if token is active
+      if (currentTier.driveFileId) {
+        const token = getStoredDriveToken();
+        if (!token) {
+          if (mounted) setNeedsDriveAuth(true);
+          return;
+        }
+        try {
+          if (mounted) setPdfBusy(true);
+          const blob = await downloadPdfFromDrive(currentTier.driveFileId, token);
+          await saveBlob(cacheKey, blob, {
+            name: currentTier.pdfName || 'sheet-music.pdf',
+            type: 'application/pdf',
+          });
+          if (mounted) {
+            objUrl = URL.createObjectURL(blob);
+            setPdfObjectUrl(objUrl);
+          }
+        } catch (err) {
+          if (!mounted) return;
+          if (err.message === 'DRIVE_TOKEN_EXPIRED') {
+            setNeedsDriveAuth(true);
+          } else {
+            console.error('Drive PDF load error:', err);
+            setPdfError('Could not load PDF from Google Drive.');
+          }
+        } finally {
+          if (mounted) setPdfBusy(false);
+        }
+      }
+    };
+
+    loadPdf();
+
     return () => {
       mounted = false;
       if (objUrl) URL.revokeObjectURL(objUrl);
     };
-  }, [activeTier, currentTier.pdfBlobId]);
+  }, [activeTier, currentTier.pdfBlobId, currentTier.driveFileId]);
 
   const updateTier = (patch) => {
     setDraft((prev) => ({
@@ -2309,41 +2817,134 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
       tiers: {
         ...prev.tiers,
         [activeTier]: {
-          ...prev.tiers[activeTier],
+          ...(prev.tiers?.[activeTier] || createDefaultTiers()[activeTier]),
           ...patch,
         },
       },
     }));
   };
 
+  const buildPendingLink = () => {
+    const trimmedUrl = newLinkUrl.trim();
+    if (!trimmedUrl) return null;
+    const url = /^https?:\/\//i.test(trimmedUrl) ? trimmedUrl : `https://${trimmedUrl}`;
+    const label = newLinkLabel.trim() || url.replace(/^https?:\/\//i, '').split('/')[0];
+    return { id: uid(), label, url };
+  };
+
   const handleAddLink = () => {
-    if (!newLinkUrl.trim()) return;
-    const url = newLinkUrl.trim().startsWith('http') ? newLinkUrl.trim() : `https://${newLinkUrl.trim()}`;
-    const label = newLinkLabel.trim() || url.replace(/^https?:\/\//, '').split('/')[0];
+    const link = buildPendingLink();
+    if (!link) return;
     updateTier({
-      links: [...(currentTier.links || []), { id: uid(), label, url }],
+      links: [...(currentTier.links || []), link],
     });
     setNewLinkLabel('');
     setNewLinkUrl('');
   };
 
+  const handleLoadFromDrive = async () => {
+    if (!currentTier.driveFileId) return;
+    setPdfError('');
+    setPdfBusy(true);
+    try {
+      const token = await ensureDriveToken();
+      const blob = await downloadPdfFromDrive(currentTier.driveFileId, token);
+      const cacheKey = currentTier.pdfBlobId || `drive_${currentTier.driveFileId}`;
+      await saveBlob(cacheKey, blob, {
+        name: currentTier.pdfName || 'sheet-music.pdf',
+        type: 'application/pdf',
+      });
+      setNeedsDriveAuth(false);
+      setPdfObjectUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return URL.createObjectURL(blob);
+      });
+    } catch (err) {
+      console.error('Manual Drive PDF fetch error:', err);
+      setPdfError(err.message || 'Failed to load PDF from Google Drive.');
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
   const handlePdfUpload = async (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    if (currentTier.pdfBlobId) {
-      await deleteBlob(currentTier.pdfBlobId);
-    }
-    const blobId = `pdf_${uid()}`;
-    await saveBlob(blobId, file, { name: file.name, type: 'application/pdf' });
-    updateTier({ pdfBlobId: blobId, pdfName: file.name, pdfUrl: '' });
     e.target.value = '';
+    if (!file) return;
+
+    setPdfError('');
+    setPdfBusy(true);
+
+    try {
+      // Grab/refresh Drive token first while user gesture is fresh (if signed in)
+      let driveToken = null;
+      if (auth?.currentUser) {
+        try {
+          driveToken = await ensureDriveToken();
+        } catch (authErr) {
+          console.warn('Drive auth skipped, saving locally:', authErr);
+          setPdfError('Saved locally only (Google Drive sign-in was cancelled or blocked).');
+        }
+      }
+
+      // Clean up old local blob & old Drive file if replacing
+      if (currentTier.pdfBlobId) {
+        await deleteBlob(currentTier.pdfBlobId);
+      }
+      if (currentTier.driveFileId && driveToken) {
+        await deletePdfFromDrive(currentTier.driveFileId, driveToken);
+      }
+
+      // Upload to Google Drive when token is available
+      let driveFileId = null;
+      if (driveToken) {
+        try {
+          const uploaded = await uploadPdfToDrive(file, driveToken);
+          driveFileId = uploaded.id;
+        } catch (upErr) {
+          if (upErr.message === 'DRIVE_TOKEN_EXPIRED') {
+            const freshToken = await ensureDriveToken();
+            const uploaded = await uploadPdfToDrive(file, freshToken);
+            driveFileId = uploaded.id;
+          } else {
+            console.error('Drive upload error:', upErr);
+            setPdfError(`Saved locally, Drive sync failed: ${upErr.message}`);
+          }
+        }
+      }
+
+      const blobId = driveFileId ? `drive_${driveFileId}` : `pdf_${uid()}`;
+      await saveBlob(blobId, file, { name: file.name, type: 'application/pdf' });
+
+      updateTier({
+        pdfBlobId: blobId,
+        driveFileId: driveFileId || null,
+        pdfName: file.name,
+        pdfUrl: '',
+      });
+    } catch (err) {
+      console.error('PDF upload error:', err);
+      setPdfError(err.message || 'Failed to upload PDF.');
+    } finally {
+      setPdfBusy(false);
+    }
   };
 
   const handleRemovePdf = async () => {
-    if (currentTier.pdfBlobId) {
-      await deleteBlob(currentTier.pdfBlobId);
+    const cacheKey = currentTier.pdfBlobId || (currentTier.driveFileId ? `drive_${currentTier.driveFileId}` : null);
+    if (cacheKey) {
+      if (item.driveFileId) deleteFileFromDrive(item.driveFileId, getStoredDriveToken())
+      await deleteBlob(cacheKey);
     }
-    updateTier({ pdfBlobId: null, pdfName: '', pdfUrl: '' });
+    if (currentTier.driveFileId) {
+      const token = getStoredDriveToken();
+      if (token) {
+        await deletePdfFromDrive(currentTier.driveFileId, token);
+      }
+    }
+    setNeedsDriveAuth(false);
+    setPdfError('');
+    updateTier({ pdfBlobId: null, driveFileId: null, pdfName: '', pdfUrl: '' });
   };
 
   const handleSave = () => {
@@ -2352,7 +2953,25 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
       .split(',')
       .map((t) => t.trim())
       .filter(Boolean);
-    onSave({ ...draft, title: draft.title.trim(), artist: draft.artist.trim(), tags: cleanedTags });
+
+    // Auto-include a typed link even if user forgot to press "+ Add Link"
+    const pendingLink = buildPendingLink();
+    const finalTiers = { ...draft.tiers };
+    if (pendingLink) {
+      const tierObj = finalTiers[activeTier] || createDefaultTiers()[activeTier];
+      finalTiers[activeTier] = {
+        ...tierObj,
+        links: [...(tierObj.links || []), pendingLink],
+      };
+    }
+
+    onSave({
+      ...draft,
+      title: draft.title.trim(),
+      artist: draft.artist.trim(),
+      tags: cleanedTags,
+      tiers: finalTiers,
+    });
   };
 
   const activePdfSrc = pdfObjectUrl || currentTier.pdfUrl;
@@ -2602,6 +3221,7 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
                     type="text"
                     value={newLinkLabel}
                     onChange={(e) => setNewLinkLabel(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), handleAddLink())}
                     placeholder="Label (e.g. Songsterr Tab)"
                     className="w-full sm:w-44 bg-[#14161c] border border-[#252936] rounded-lg px-2.5 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
                   />
@@ -2609,6 +3229,7 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
                     type="url"
                     value={newLinkUrl}
                     onChange={(e) => setNewLinkUrl(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), handleAddLink())}
                     placeholder="https://..."
                     className="flex-1 bg-[#14161c] border border-[#252936] rounded-lg px-2.5 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
                   />
@@ -2622,37 +3243,61 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
                 </div>
               </div>
 
-              {/* PDF Sheet Music Upload / URL & Inline Viewer */}
+              {/* PDF Sheet Music Upload / Google Drive Sync & Inline Viewer */}
               <div className="space-y-3 pt-2 border-t border-[#252936]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-medium text-zinc-400 flex items-center gap-1.5">
-                    <FileText size={14} className="text-amber-400" /> PDF Sheet Music ({activeTier}★)
+                    <FileText size={14} className="text-amber-400" />
+                    <span>PDF Sheet Music ({activeTier}★)</span>
+                    {currentTier.driveFileId && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300">
+                        <Cloud size={10} /> Google Drive
+                      </span>
+                    )}
                   </label>
                   <div className="flex flex-wrap items-center gap-2">
-                    <label className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] border border-[#2d3242] text-xs font-medium text-zinc-100 cursor-pointer">
-                      <Upload size={13} className="text-amber-400" />
-                      Upload PDF
-                      <input type="file" accept="application/pdf" onChange={handlePdfUpload} className="hidden" />
+                    <label
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] border border-[#2d3242] text-xs font-medium text-zinc-100 ${
+                        pdfBusy ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
+                      }`}
+                    >
+                      {pdfBusy ? (
+                        <Loader2 size={13} className="text-amber-400 animate-spin" />
+                      ) : (
+                        <Upload size={13} className="text-amber-400" />
+                      )}
+                      {pdfBusy ? 'Syncing...' : 'Upload PDF'}
+                      <input
+                        type="file"
+                        accept="application/pdf"
+                        onChange={handlePdfUpload}
+                        disabled={pdfBusy}
+                        className="hidden"
+                      />
                     </label>
-                    {activePdfSrc && (
+                    {(activePdfSrc || currentTier.driveFileId) && (
                       <>
-                        <button
-                          type="button"
-                          onClick={() => setPdfExpanded((e) => !e)}
-                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] text-xs text-zinc-200"
-                        >
-                          {pdfExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                          {pdfExpanded ? 'Compact' : 'Fullscreen'}
-                        </button>
-                        <a
-                          href={activePdfSrc}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          download={currentTier.pdfName || 'sheet-music.pdf'}
-                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] text-xs text-zinc-200"
-                        >
-                          <ExternalLink size={13} /> Open
-                        </a>
+                        {activePdfSrc && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setPdfExpanded((e) => !e)}
+                              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] text-xs text-zinc-200"
+                            >
+                              {pdfExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                              {pdfExpanded ? 'Compact' : 'Fullscreen'}
+                            </button>
+                            <a
+                              href={activePdfSrc}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              download={currentTier.pdfName || 'sheet-music.pdf'}
+                              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] text-xs text-zinc-200"
+                            >
+                              <ExternalLink size={13} /> Open
+                            </a>
+                          </>
+                        )}
                         <button
                           type="button"
                           onClick={handleRemovePdf}
@@ -2666,7 +3311,13 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
                   </div>
                 </div>
 
-                {!currentTier.pdfBlobId && (
+                {pdfError && (
+                  <p className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                    {pdfError}
+                  </p>
+                )}
+
+                {!currentTier.pdfBlobId && !currentTier.driveFileId && (
                   <input
                     type="url"
                     value={currentTier.pdfUrl || ''}
@@ -2674,6 +3325,24 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
                     placeholder="Or paste a direct PDF URL (https://.../sheet.pdf)"
                     className="w-full bg-[#14161c] border border-[#252936] rounded-lg px-3 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
                   />
+                )}
+
+                {needsDriveAuth && currentTier.driveFileId && !activePdfSrc && (
+                  <div className="rounded-xl border border-[#252936] bg-[#14161c] p-5 flex flex-col items-center justify-center gap-2.5 text-center">
+                    <Cloud size={22} className="text-amber-400" />
+                    <p className="text-xs text-zinc-300">
+                      <span className="font-semibold text-white">{currentTier.pdfName || 'Sheet music PDF'}</span> is
+                      stored on your Google Drive.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleLoadFromDrive}
+                      disabled={pdfBusy}
+                      className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 text-xs font-bold transition-colors"
+                    >
+                      {pdfBusy ? 'Loading...' : 'Load PDF from Google Drive'}
+                    </button>
+                  </div>
                 )}
 
                 {activePdfSrc && (
@@ -2702,7 +3371,7 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
           <button
             type="button"
             onClick={handleSave}
-            disabled={!draft.title.trim()}
+            disabled={!draft.title.trim() || pdfBusy}
             className="flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-zinc-950 font-bold text-xs transition-colors"
           >
             <Save size={14} />
@@ -2956,6 +3625,7 @@ export default function App() {
   const handleDeleteLog = async (log) => {
     if (log.media?.length) {
       for (const m of log.media) {
+        if (item.driveFileId) deleteFileFromDrive(item.driveFileId, getStoredDriveToken())
         await deleteBlob(m.blobId);
       }
     }
@@ -3526,6 +4196,7 @@ const handleSaveSong = async (savedSong) => {
                             item={m}
                             onDelete={async (item) => {
                               await deleteBlob(item.blobId);
+                              if (item.driveFileId) deleteFileFromDrive(item.driveFileId, getStoredDriveToken())
                               await persistSession({
                                 ...log,
                                 media: (log.media || []).filter((x) => x.id !== item.id),
