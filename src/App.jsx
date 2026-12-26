@@ -1854,7 +1854,13 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
   const [step, setStep] = useState('setup'); // 'setup' | 'active' | 'wrapup' | 'summary'
   const [selectedTemplateId, setSelectedTemplateId] = useState('quick30');
   const [phases, setPhases] = useState(() =>
-    PRACTICE_TEMPLATES.quick30.phases.map((p) => ({ ...p, id: uid(), completed: false }))
+    PRACTICE_TEMPLATES.quick30.phases.map((p) => ({
+      ...p,
+      id: uid(),
+      completed: false,
+      actualSeconds: 0,
+      remainingSeconds: null,
+    }))
   );
   const [guitarFocus, setGuitarFocus] = useState('Both');
   const [checklist, setChecklist] = useState({ tuned: false, ready: false, relaxed: false });
@@ -1862,6 +1868,7 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
   // Active phase runner state
   const [activeIndex, setActiveIndex] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState(180);
+  const [activeElapsed, setActiveElapsed] = useState(0);
   const [timerRunning, setTimerRunning] = useState(false);
   const [showDrills, setShowDrills] = useState(false);
   const [selectedSongIds, setSelectedSongIds] = useState([]);
@@ -1881,87 +1888,220 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
   const [aiFeedback, setAiFeedback] = useState(null);
 
   // CRITICAL BUG FIX: Store playChime in a ref and use timestamp-based delta interval
-  // that ONLY depends on [step, timerRunning] — NEVER on metronome or beat ticks!
+  // that ONLY depends on [step, timerRunning, activeIndex] — NEVER on metronome or beat ticks!
   const playChimeRef = useRef(metronome.playChime);
   useEffect(() => {
     playChimeRef.current = metronome.playChime;
   }, [metronome.playChime]);
 
   const endTimeRef = useRef(null);
+  const phaseStartTimeRef = useRef(null);
+  const secondsLeftRef = useRef(180);
+  const activeElapsedRef = useRef(0);
+  const chimePlayedRef = useRef(false);
+
+  const getLivePhaseSnapshot = () => {
+    const now = Date.now();
+    let remaining = secondsLeftRef.current;
+    let elapsed = activeElapsedRef.current;
+
+    if (endTimeRef.current !== null) {
+      const rawRem = Math.ceil((endTimeRef.current - now) / 1000);
+      remaining = rawRem === 0 ? 0 : rawRem;
+    }
+    if (phaseStartTimeRef.current !== null) {
+      elapsed = Math.max(0, Math.floor((now - phaseStartTimeRef.current) / 1000));
+    }
+    return { remaining, elapsed };
+  };
 
   useEffect(() => {
     if (step !== 'active' || !timerRunning) {
       endTimeRef.current = null;
+      phaseStartTimeRef.current = null;
       return;
     }
 
-    // Anchor target end timestamp based on current secondsLeft
-    endTimeRef.current = Date.now() + secondsLeft * 1000;
+    const now = Date.now();
+    endTimeRef.current = now + secondsLeftRef.current * 1000;
+    phaseStartTimeRef.current = now - activeElapsedRef.current * 1000;
 
     const intervalId = setInterval(() => {
-      if (!endTimeRef.current) return;
-      const remaining = Math.max(0, Math.ceil((endTimeRef.current - Date.now()) / 1000));
+      if (endTimeRef.current === null || phaseStartTimeRef.current === null) return;
+      const tickNow = Date.now();
+      const rawRem = Math.ceil((endTimeRef.current - tickNow) / 1000);
+      const remaining = rawRem === 0 ? 0 : rawRem;
+      const elapsed = Math.max(0, Math.floor((tickNow - phaseStartTimeRef.current) / 1000));
+
+      secondsLeftRef.current = remaining;
+      activeElapsedRef.current = elapsed;
       setSecondsLeft(remaining);
-      if (remaining <= 0) {
-        clearInterval(intervalId);
-        endTimeRef.current = null;
-        setTimerRunning(false);
+      setActiveElapsed(elapsed);
+
+      // Přehraj chime jednou při průchodu nulou, ale timer nech běžet do mínusu
+      if (remaining <= 0 && !chimePlayedRef.current) {
+        chimePlayedRef.current = true;
         playChimeRef.current?.();
       }
     }, 250);
 
     return () => clearInterval(intervalId);
-    // Intentionally ONLY depends on step and timerRunning so metronome re-renders NEVER reset it
-  }, [step, timerRunning]);
+    // Intentionally ONLY depends on step, timerRunning, activeIndex so metronome re-renders NEVER reset it
+  }, [step, timerRunning, activeIndex]);
 
   const selectTemplate = (tid) => {
     setSelectedTemplateId(tid);
     const tpl = PRACTICE_TEMPLATES[tid];
-    setPhases(tpl.phases.map((p) => ({ ...p, id: uid(), completed: false })));
+    setPhases(
+      tpl.phases.map((p) => ({
+        ...p,
+        id: uid(),
+        completed: false,
+        actualSeconds: 0,
+        remainingSeconds: null,
+      }))
+    );
   };
 
   const startSession = () => {
     if (phases.length === 0) return;
+    const firstSecs = Math.max(1, phases[0].minutes) * 60;
+    setPhases((prev) =>
+      prev.map((p) => ({ ...p, completed: false, actualSeconds: 0, remainingSeconds: null }))
+    );
+    endTimeRef.current = null;
+    phaseStartTimeRef.current = null;
+    secondsLeftRef.current = firstSecs;
+    activeElapsedRef.current = 0;
+    chimePlayedRef.current = false;
+
     setActiveIndex(0);
-    setSecondsLeft(Math.max(1, phases[0].minutes) * 60);
+    setSecondsLeft(firstSecs);
+    setActiveElapsed(0);
     setTimerRunning(true);
     setStep('active');
   };
 
+  const toggleTimer = () => {
+    if (timerRunning) {
+      const { remaining, elapsed } = getLivePhaseSnapshot();
+      endTimeRef.current = null;
+      phaseStartTimeRef.current = null;
+      secondsLeftRef.current = remaining;
+      activeElapsedRef.current = elapsed;
+      setSecondsLeft(remaining);
+      setActiveElapsed(elapsed);
+      setPhases((prev) =>
+        prev.map((p, i) =>
+          i === activeIndex ? { ...p, actualSeconds: elapsed, remainingSeconds: remaining } : p
+        )
+      );
+      setTimerRunning(false);
+    } else {
+      setTimerRunning(true);
+    }
+  };
+
   const jumpToPhase = (idx) => {
+    if (idx === activeIndex) return;
+    const { remaining, elapsed } = getLivePhaseSnapshot();
+    const updatedPhases = phases.map((p, i) =>
+      i === activeIndex ? { ...p, actualSeconds: elapsed, remainingSeconds: remaining } : p
+    );
+    setPhases(updatedPhases);
+
+    const targetPhase = updatedPhases[idx];
+    const targetSecs =
+      targetPhase.remainingSeconds != null
+        ? targetPhase.remainingSeconds
+        : Math.max(1, targetPhase.minutes) * 60;
+    const targetElapsed = targetPhase.actualSeconds || 0;
+
+    endTimeRef.current = null;
+    phaseStartTimeRef.current = null;
+    secondsLeftRef.current = targetSecs;
+    activeElapsedRef.current = targetElapsed;
+    chimePlayedRef.current = targetSecs <= 0;
+
     setTimerRunning(false);
     setActiveIndex(idx);
-    setSecondsLeft(Math.max(1, phases[idx].minutes) * 60);
+    setSecondsLeft(targetSecs);
+    setActiveElapsed(targetElapsed);
   };
 
   const addOneMinute = () => {
-    if (endTimeRef.current) {
+    const { remaining } = getLivePhaseSnapshot();
+    const nextSecs = remaining + 60;
+    if (endTimeRef.current !== null) {
       endTimeRef.current += 60 * 1000;
     }
-    setSecondsLeft((s) => s + 60);
+    secondsLeftRef.current = nextSecs;
+    if (nextSecs > 0) {
+      chimePlayedRef.current = false;
+    }
+    setSecondsLeft(nextSecs);
+    setPhases((prev) =>
+      prev.map((p, i) => (i === activeIndex ? { ...p, remainingSeconds: nextSecs } : p))
+    );
   };
 
   const resetCurrentPhaseTimer = () => {
+    const resetSecs = Math.max(1, phases[activeIndex].minutes) * 60;
     setTimerRunning(false);
     endTimeRef.current = null;
-    setSecondsLeft(Math.max(1, phases[activeIndex].minutes) * 60);
+    phaseStartTimeRef.current = null;
+    secondsLeftRef.current = resetSecs;
+    activeElapsedRef.current = 0;
+    chimePlayedRef.current = false;
+
+    setSecondsLeft(resetSecs);
+    setActiveElapsed(0);
+    setPhases((prev) =>
+      prev.map((p, i) =>
+        i === activeIndex ? { ...p, actualSeconds: 0, remainingSeconds: null } : p
+      )
+    );
   };
 
   const completeCurrentAndNext = (markCompleted = true) => {
-    if (markCompleted) {
-      setPhases((prev) => prev.map((p, i) => (i === activeIndex ? { ...p, completed: true } : p)));
-    }
+    const { remaining, elapsed } = getLivePhaseSnapshot();
+    const updatedPhases = phases.map((p, i) =>
+      i === activeIndex
+        ? {
+            ...p,
+            completed: markCompleted ? true : p.completed,
+            actualSeconds: elapsed,
+            remainingSeconds: remaining,
+          }
+        : p
+    );
+    setPhases(updatedPhases);
+
     if (activeIndex < phases.length - 1) {
       const nextIdx = activeIndex + 1;
-      const nextSecs = Math.max(1, phases[nextIdx].minutes) * 60;
+      const nextPhase = updatedPhases[nextIdx];
+      const nextSecs =
+        nextPhase.remainingSeconds != null
+          ? nextPhase.remainingSeconds
+          : Math.max(1, nextPhase.minutes) * 60;
+      const nextElapsed = nextPhase.actualSeconds || 0;
+
+      endTimeRef.current = null;
+      phaseStartTimeRef.current = null;
+      secondsLeftRef.current = nextSecs;
+      activeElapsedRef.current = nextElapsed;
+      chimePlayedRef.current = nextSecs <= 0;
+
       setActiveIndex(nextIdx);
       setSecondsLeft(nextSecs);
-      if (timerRunning) {
-        endTimeRef.current = Date.now() + nextSecs * 1000;
-      } else {
-        setTimerRunning(true);
-      }
+      setActiveElapsed(nextElapsed);
+      setTimerRunning(true);
     } else {
+      endTimeRef.current = null;
+      phaseStartTimeRef.current = null;
+      secondsLeftRef.current = remaining;
+      activeElapsedRef.current = elapsed;
+
       setTimerRunning(false);
       setPeakBpm(metronome.bpm);
       setJournalSubdivision(metronome.subdivision);
@@ -1977,8 +2117,20 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
     setPhases(copy);
   };
 
+  const getPhaseActualSeconds = (p, idx) =>
+    step === 'active' && idx === activeIndex ? activeElapsed : p.actualSeconds || 0;
+
+  const getPhaseEffectiveSeconds = (p, idx) =>
+    Math.max((Number(p.minutes) || 0) * 60, getPhaseActualSeconds(p, idx));
+
   const completedCount = phases.filter((p) => p.completed).length;
-  const totalMinutes = phases.reduce((sum, p) => sum + (Number(p.minutes) || 0), 0);
+  const plannedMinutes = phases.reduce((sum, p) => sum + (Number(p.minutes) || 0), 0);
+  const effectiveTotalSeconds = phases.reduce(
+    (sum, p, idx) => sum + getPhaseEffectiveSeconds(p, idx),
+    0
+  );
+  const totalMinutes = Math.round(effectiveTotalSeconds / 60);
+  const overtimeMinutes = Math.max(0, totalMinutes - plannedMinutes);
   const checklistBonus = checklist.tuned && checklist.ready && checklist.relaxed ? 15 : 0;
 
   const calculateXp = () => {
@@ -1993,22 +2145,32 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
 
   const handleFinishSession = async (withAICoach = false) => {
     const xpEarned = calculateXp();
+    const finalPhases = phases.map((p, idx) => {
+      const planned = Number(p.minutes) || 0;
+      const actualSec = getPhaseActualSeconds(p, idx);
+      const effectiveMinutes = Math.round(Math.max(planned * 60, actualSec) / 60);
+      return {
+        name: p.name,
+        minutes: effectiveMinutes,
+        plannedMinutes: planned,
+        actualSeconds: actualSec,
+        completed: p.completed,
+        notes: p.notes,
+      };
+    });
+
     const logEntry = {
       id: `log_${uid()}`,
       date: dateKey,
       templateName: PRACTICE_TEMPLATES[selectedTemplateId]?.name || 'Custom Session',
       guitarFocus,
       totalMinutes,
+      plannedMinutes,
       xpEarned,
       peakBpm: Number(peakBpm) || 0,
       subdivision: Number(journalSubdivision) || 1,
       nps: journalNps,
-      phases: phases.map((p) => ({
-        name: p.name,
-        minutes: Number(p.minutes) || 0,
-        completed: p.completed,
-        notes: p.notes,
-      })),
+      phases: finalPhases,
       songIds: selectedSongIds,
       journal: {
         problemSpots: problemSpots.trim(),
@@ -2042,7 +2204,13 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
     }
   };
 
-  const fmtTimer = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  const fmtTimer = (s) => {
+    const isNeg = s < 0;
+    const abs = Math.abs(s);
+    const mins = Math.floor(abs / 60);
+    const secs = abs % 60;
+    return `${isNeg ? '-' : ''}${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
   const currentPhase = phases[activeIndex];
 
   return (
@@ -2235,6 +2403,8 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
                 {phases.map((p, idx) => {
                   const isCurrent = idx === activeIndex;
+                  const extraSecs = Math.max(0, getPhaseActualSeconds(p, idx) - (Number(p.minutes) || 0) * 60);
+                  const extraMin = Math.round(extraSecs / 60);
                   return (
                     <button
                       key={p.id}
@@ -2250,7 +2420,9 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
                     >
                       {p.completed ? <CheckCircle2 size={13} /> : <span>{idx + 1}.</span>}
                       <span>{p.name}</span>
-                      <span className="opacity-60">({p.minutes}m)</span>
+                      <span className="opacity-60">
+                        ({p.minutes}m{extraMin > 0 ? ` +${extraMin}m` : ''})
+                      </span>
                     </button>
                   );
                 })}
@@ -2263,19 +2435,38 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
                     Phase {activeIndex + 1} of {phases.length}
                   </div>
                   <h3 className="text-2xl font-bold text-white mt-0.5">{currentPhase.name}</h3>
-                  <div className="text-xs text-zinc-400 mt-1">
-                    Estimated Session XP: <span className="text-emerald-400 font-semibold">+{calculateXp()} XP</span>
+                  <div className="text-xs text-zinc-400 mt-1 flex flex-wrap items-center justify-center md:justify-start gap-x-3 gap-y-0.5">
+                    <span>
+                      Session Time: <span className="text-zinc-200 font-semibold">{totalMinutes} min</span>
+                      {overtimeMinutes > 0 && (
+                        <span className="text-amber-400 font-semibold"> (+{overtimeMinutes}m overtime)</span>
+                      )}
+                    </span>
+                    <span>
+                      Estimated XP: <span className="text-emerald-400 font-semibold">+{calculateXp()} XP</span>
+                    </span>
                   </div>
                 </div>
 
                 <div className="flex flex-col items-center gap-3">
-                  <div className="font-mono text-5xl font-bold tracking-tight text-white">
-                    {fmtTimer(secondsLeft)}
+                  <div className="text-center">
+                    <div
+                      className={`font-mono text-5xl font-bold tracking-tight transition-colors ${
+                        secondsLeft < 0 ? 'text-amber-400' : 'text-white'
+                      }`}
+                    >
+                      {fmtTimer(secondsLeft)}
+                    </div>
+                    {secondsLeft < 0 && (
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-400/90 mt-1">
+                        Overtime • counted in total time
+                      </div>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setTimerRunning((r) => !r)}
+                      onClick={toggleTimer}
                       className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs transition-colors"
                     >
                       {timerRunning ? <Pause size={14} /> : <Play size={14} />}
@@ -2514,9 +2705,20 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
                     Save your log or send it (along with your recording) to the AI Guitar Coach for instant feedback.
                   </p>
                 </div>
-                <div className="text-right">
-                  <div className="text-xs text-zinc-400">Total XP</div>
-                  <div className="text-lg font-bold text-amber-400">+{calculateXp()} XP</div>
+                <div className="flex items-center gap-5 text-right">
+                  <div>
+                    <div className="text-xs text-zinc-400">Total Time</div>
+                    <div className="text-lg font-bold text-white">
+                      {totalMinutes} min
+                      {overtimeMinutes > 0 && (
+                        <span className="text-xs font-semibold text-amber-400 ml-1">(+{overtimeMinutes}m)</span>
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-zinc-400">Total XP</div>
+                    <div className="text-lg font-bold text-amber-400">+{calculateXp()} XP</div>
+                  </div>
                 </div>
               </div>
 
