@@ -61,6 +61,10 @@ import {
   Loader2,
   RefreshCw,
 } from 'lucide-react';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 // ============================================================================
 // 1. FIREBASE INITIALIZATION & AUTH HELPERS (OUTSIDE COMPONENT)
@@ -2741,6 +2745,7 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
   const [newLinkLabel, setNewLinkLabel] = useState('');
   const [newLinkUrl, setNewLinkUrl] = useState('');
   const [pdfObjectUrl, setPdfObjectUrl] = useState(null);
+  const [pdfBlob, setPdfBlob] = useState(null);
   const [pdfExpanded, setPdfExpanded] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -2756,6 +2761,7 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
     let mounted = true;
     setPdfObjectUrl(null);
     setPdfError('');
+    setPdfBlob(null);
     setNeedsDriveAuth(false);
 
     const loadPdf = async () => {
@@ -2766,6 +2772,7 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
         const rec = await getBlob(cacheKey);
         if (mounted && rec?.blob) {
           objUrl = URL.createObjectURL(rec.blob);
+          setPdfBlob(rec.blob);
           setPdfObjectUrl(objUrl);
           return;
         }
@@ -2787,6 +2794,7 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
           });
           if (mounted) {
             objUrl = URL.createObjectURL(blob);
+            setPdfBlob(blob);
             setPdfObjectUrl(objUrl);
           }
         } catch (err) {
@@ -2855,6 +2863,7 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
         type: 'application/pdf',
       });
       setNeedsDriveAuth(false);
+      setPdfBlob(blob);
       setPdfObjectUrl((prev) => {
         if (prev) URL.revokeObjectURL(prev);
         return URL.createObjectURL(blob);
@@ -2930,10 +2939,9 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
     }
   };
 
-  const handleRemovePdf = async () => {
+const handleRemovePdf = async () => {
     const cacheKey = currentTier.pdfBlobId || (currentTier.driveFileId ? `drive_${currentTier.driveFileId}` : null);
     if (cacheKey) {
-      if (item.driveFileId) deleteFileFromDrive(item.driveFileId, getStoredDriveToken())
       await deleteBlob(cacheKey);
     }
     if (currentTier.driveFileId) {
@@ -2944,6 +2952,8 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
     }
     setNeedsDriveAuth(false);
     setPdfError('');
+    setPdfObjectUrl(null);
+    setPdfBlob(null);
     updateTier({ pdfBlobId: null, driveFileId: null, pdfName: '', pdfUrl: '' });
   };
 
@@ -3287,15 +3297,25 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
                               {pdfExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
                               {pdfExpanded ? 'Compact' : 'Fullscreen'}
                             </button>
+                            {currentTier.driveFileId && (
                             <a
-                              href={activePdfSrc}
+                              href={`https://drive.google.com/file/d/${currentTier.driveFileId}/view`}
                               target="_blank"
                               rel="noopener noreferrer"
+                              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] text-xs text-zinc-200"
+                            >
+                              <ExternalLink size={13} /> Drive
+                            </a>
+                          )}
+                          {activePdfSrc && (
+                            <a
+                              href={activePdfSrc}
                               download={currentTier.pdfName || 'sheet-music.pdf'}
                               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] text-xs text-zinc-200"
                             >
-                              <ExternalLink size={13} /> Open
+                              <FileText size={13} /> Download
                             </a>
+                          )}
                           </>
                         )}
                         <button
@@ -3345,14 +3365,18 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
                   </div>
                 )}
 
-                {activePdfSrc && (
-                  <div className="rounded-xl overflow-hidden border border-[#252936] bg-zinc-950">
-                    <iframe
-                      src={activePdfSrc}
-                      title="PDF Sheet Music Viewer"
-                      className={`w-full ${pdfExpanded ? 'h-[65vh]' : 'h-80'}`}
-                    />
-                  </div>
+                {pdfBlob ? (
+                  <PdfCanvasViewer blob={pdfBlob} expanded={pdfExpanded} />
+                ) : (
+                  activePdfSrc && (
+                    <div className="rounded-xl overflow-hidden border border-[#252936] bg-zinc-950">
+                      <iframe
+                        src={activePdfSrc}
+                        title="PDF Sheet Music Viewer"
+                        className={`w-full ${pdfExpanded ? 'h-[65vh]' : 'h-80'}`}
+                      />
+                    </div>
+                  )
                 )}
               </div>
             </div>
@@ -3378,6 +3402,141 @@ function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
             Save Song
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function PdfCanvasViewer({ blob, expanded }) {
+  const containerRef = useRef(null);
+  const [rendering, setRendering] = useState(true);
+  const [pageCount, setPageCount] = useState(0);
+  const [renderError, setRenderError] = useState('');
+  const [zoom, setZoom] = useState(100);
+
+  useEffect(() => {
+    let cancelled = false;
+    let loadingTask = null;
+    let activeRenderTask = null;
+
+    const renderPdf = async () => {
+      const container = containerRef.current;
+      if (!container || !blob) return;
+
+      setRendering(true);
+      setRenderError('');
+      setPageCount(0);
+
+      try {
+        const buffer = await blob.arrayBuffer();
+        if (cancelled) return;
+
+        loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
+        const pdfDoc = await loadingTask.promise;
+        if (cancelled) return;
+
+        setPageCount(pdfDoc.numPages);
+        container.innerHTML = '';
+
+        // Vysoké interní rozlišení pro ostré taby na 1x monitorech i mobilech
+        const dpr = Math.max(window.devicePixelRatio || 1, 2);
+        const baseWidth = container.clientWidth || window.innerWidth - 48;
+        const targetPixelWidth = Math.min(Math.max(Math.round(baseWidth * dpr), 1800), 2400);
+
+        for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+          if (cancelled) return;
+          const page = await pdfDoc.getPage(pageNum);
+          if (cancelled) return;
+
+          const unscaled = page.getViewport({ scale: 1 });
+          const scale = targetPixelWidth / unscaled.width;
+          const viewport = page.getViewport({ scale });
+
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.floor(viewport.width);
+          canvas.height = Math.floor(viewport.height);
+          canvas.style.width = '100%';
+          canvas.style.height = 'auto';
+          canvas.className = 'block mx-auto rounded-lg shadow bg-white';
+
+          const ctx = canvas.getContext('2d');
+          container.appendChild(canvas);
+
+          activeRenderTask = page.render({
+            canvasContext: ctx,
+            viewport,
+          });
+          await activeRenderTask.promise;
+          activeRenderTask = null;
+        }
+      } catch (err) {
+        if (!cancelled && err?.name !== 'RenderingCancelledException') {
+          console.error('PDF render error:', err);
+          setRenderError('Could not render PDF preview on this device.');
+        }
+      } finally {
+        if (!cancelled) setRendering(false);
+      }
+    };
+
+    renderPdf();
+
+    return () => {
+      cancelled = true;
+      try {
+        activeRenderTask?.cancel();
+      } catch {}
+      if (loadingTask && typeof loadingTask.destroy === 'function') {
+        loadingTask.destroy().catch(() => {});
+      }
+    };
+  }, [blob]);
+
+  return (
+    <div className="rounded-xl border border-[#252936] bg-zinc-950 overflow-hidden">
+      <div className="flex items-center justify-between px-3 py-1.5 bg-[#101218] border-b border-[#252936] text-[11px] text-zinc-400">
+        <span>{pageCount ? `${pageCount} ${pageCount === 1 ? 'page' : 'pages'}` : 'PDF Preview'}</span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.max(75, z - 25))}
+            className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200 font-bold"
+            title="Zoom out"
+          >
+            −
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoom(100)}
+            className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-300 font-mono"
+            title="Reset zoom"
+          >
+            {zoom}%
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.min(200, z + 25))}
+            className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200 font-bold"
+            title="Zoom in"
+          >
+            +
+          </button>
+        </div>
+      </div>
+
+      <div className={`overflow-auto p-2 ${expanded ? 'h-[68vh]' : 'max-h-[460px]'}`}>
+        {rendering && (
+          <div className="flex items-center justify-center gap-2 py-6 text-xs text-zinc-400">
+            <Loader2 size={14} className="animate-spin text-amber-400" />
+            <span>Rendering PDF{pageCount ? ` (${pageCount} pages)` : ''}...</span>
+          </div>
+        )}
+        {renderError && <p className="text-xs text-red-400 text-center py-4">{renderError}</p>}
+        <div
+          ref={containerRef}
+          className="space-y-3 mx-auto"
+          style={{ width: `${zoom}%`, minWidth: zoom > 100 ? `${zoom}%` : undefined }}
+        />
       </div>
     </div>
   );
