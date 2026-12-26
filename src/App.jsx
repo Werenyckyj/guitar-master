@@ -3366,7 +3366,12 @@ const handleRemovePdf = async () => {
                 )}
 
                 {pdfBlob ? (
-                  <PdfCanvasViewer blob={pdfBlob} expanded={pdfExpanded} />
+                  <PdfCanvasViewer
+                    blob={pdfBlob}
+                    expanded={pdfExpanded}
+                    onToggleExpand={() => setPdfExpanded((e) => !e)}
+                    title={`${draft.title || 'Sheet Music'} (${activeTier}★)`}
+                  />
                 ) : (
                   activePdfSrc && (
                     <div className="rounded-xl overflow-hidden border border-[#252936] bg-zinc-950">
@@ -3407,13 +3412,47 @@ const handleRemovePdf = async () => {
   );
 }
 
-function PdfCanvasViewer({ blob, expanded }) {
+function applyPdfCanvasStyle(canvas, { expanded, viewMode, zoom }) {
+  if (!expanded || viewMode === 'fit-width') {
+    canvas.style.width = '100%';
+    canvas.style.height = 'auto';
+    canvas.style.maxWidth = 'none';
+    canvas.style.maxHeight = 'none';
+    return;
+  }
+
+  // Režim na výšku (1 strana nebo 2 strany vedle sebe)
+  if (zoom <= 100) {
+    canvas.style.width = 'auto';
+    canvas.style.height = 'auto';
+    canvas.style.maxWidth = viewMode === 'two-page' ? '100%' : `${zoom}%`;
+    canvas.style.maxHeight =
+      zoom === 100 ? 'calc(100vh - 68px)' : `calc((100vh - 68px) * ${zoom / 100})`;
+  } else {
+    canvas.style.width = 'auto';
+    canvas.style.height = `calc((100vh - 68px) * ${zoom / 100})`;
+    canvas.style.maxWidth = 'none';
+    canvas.style.maxHeight = 'none';
+  }
+}
+
+function PdfCanvasViewer({ blob, expanded, onToggleExpand, title }) {
+  const viewerRef = useRef(null);
+  const scrollRef = useRef(null);
   const containerRef = useRef(null);
+
   const [rendering, setRendering] = useState(true);
   const [pageCount, setPageCount] = useState(0);
+  const [currentPage, setCurrentPage] = useState(1);
   const [renderError, setRenderError] = useState('');
+  const [viewMode, setViewMode] = useState('fit-page'); // 'fit-page' | 'two-page' | 'fit-width'
   const [zoom, setZoom] = useState(100);
+  const [isNativeFs, setIsNativeFs] = useState(false);
 
+  const styleOptsRef = useRef({ expanded, viewMode, zoom });
+  styleOptsRef.current = { expanded, viewMode, zoom };
+
+  // 1) Vykreslení PDF ve vysokém rozlišení (běží jen při změně souboru)
   useEffect(() => {
     let cancelled = false;
     let loadingTask = null;
@@ -3426,6 +3465,7 @@ function PdfCanvasViewer({ blob, expanded }) {
       setRendering(true);
       setRenderError('');
       setPageCount(0);
+      setCurrentPage(1);
 
       try {
         const buffer = await blob.arrayBuffer();
@@ -3438,7 +3478,6 @@ function PdfCanvasViewer({ blob, expanded }) {
         setPageCount(pdfDoc.numPages);
         container.innerHTML = '';
 
-        // Vysoké interní rozlišení pro ostré taby na 1x monitorech i mobilech
         const dpr = Math.max(window.devicePixelRatio || 1, 2);
         const baseWidth = container.clientWidth || window.innerWidth - 48;
         const targetPixelWidth = Math.min(Math.max(Math.round(baseWidth * dpr), 1800), 2400);
@@ -3455,17 +3494,14 @@ function PdfCanvasViewer({ blob, expanded }) {
           const canvas = document.createElement('canvas');
           canvas.width = Math.floor(viewport.width);
           canvas.height = Math.floor(viewport.height);
-          canvas.style.width = '100%';
-          canvas.style.height = 'auto';
-          canvas.className = 'block mx-auto rounded-lg shadow bg-white';
+          canvas.dataset.page = String(pageNum);
+          canvas.className = 'block rounded-lg shadow-lg bg-white';
+          applyPdfCanvasStyle(canvas, styleOptsRef.current);
 
           const ctx = canvas.getContext('2d');
           container.appendChild(canvas);
 
-          activeRenderTask = page.render({
-            canvasContext: ctx,
-            viewport,
-          });
+          activeRenderTask = page.render({ canvasContext: ctx, viewport });
           await activeRenderTask.promise;
           activeRenderTask = null;
         }
@@ -3492,51 +3528,257 @@ function PdfCanvasViewer({ blob, expanded }) {
     };
   }, [blob]);
 
+  // 2) Okamžité přepočítání rozměrů pláten bez překreslování PDF
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    container.querySelectorAll('canvas').forEach((canvas) => {
+      applyPdfCanvasStyle(canvas, { expanded, viewMode, zoom });
+    });
+  }, [expanded, viewMode, zoom]);
+
+  // Reset zoomu při přepnutí do fullscreenu a zavření nativního FS při odchodu
+  useEffect(() => {
+    if (expanded) {
+      setZoom(100);
+    } else if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+  }, [expanded]);
+
+  useEffect(() => {
+    const onFsChange = () => setIsNativeFs(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const jumpToPage = useCallback(
+    (targetPage) => {
+      if (!pageCount || !containerRef.current) return;
+      const clamped = Math.max(1, Math.min(pageCount, targetPage));
+      const canvas = containerRef.current.querySelector(`canvas[data-page="${clamped}"]`);
+      if (canvas) {
+        canvas.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        setCurrentPage(clamped);
+      }
+    },
+    [pageCount]
+  );
+
+  // 3) Klávesové zkratky ve fullscreenu (Esc, šipky do stran, PageUp/PageDown)
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (e) => {
+      const step = viewMode === 'two-page' ? 2 : 1;
+      if (e.key === 'Escape' && !document.fullscreenElement) {
+        e.preventDefault();
+        onToggleExpand?.();
+      } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault();
+        jumpToPage(currentPage + step);
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        jumpToPage(currentPage - step);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [expanded, viewMode, currentPage, jumpToPage, onToggleExpand]);
+
+  const handleScroll = () => {
+    const scroller = scrollRef.current;
+    const container = containerRef.current;
+    if (!scroller || !container) return;
+    const topEdge = scroller.getBoundingClientRect().top + 32;
+    const canvases = container.querySelectorAll('canvas');
+    let closestPage = 1;
+    let minDist = Infinity;
+    canvases.forEach((c) => {
+      const dist = Math.abs(c.getBoundingClientRect().top - topEdge);
+      if (dist < minDist) {
+        minDist = dist;
+        closestPage = Number(c.dataset.page) || 1;
+      }
+    });
+    setCurrentPage(closestPage);
+  };
+
+  const toggleNativeFullscreen = () => {
+    if (!viewerRef.current) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      viewerRef.current.requestFullscreen?.().catch(() => {});
+    }
+  };
+
+  const pageStep = expanded && viewMode === 'two-page' ? 2 : 1;
+  const canNativeFs = typeof document !== 'undefined' && document.fullscreenEnabled;
+
+  const pagesWrapperClass = !expanded
+    ? 'flex flex-col items-center gap-3 mx-auto'
+    : viewMode === 'two-page'
+    ? 'grid grid-cols-1 md:grid-cols-2 gap-3 items-start justify-items-center mx-auto w-fit max-w-full'
+    : 'flex flex-col items-center gap-4 mx-auto';
+
+  const pagesWrapperStyle =
+    !expanded || viewMode === 'fit-width'
+      ? { width: `${zoom}%`, minWidth: zoom > 100 ? `${zoom}%` : undefined }
+      : undefined;
+
   return (
-    <div className="rounded-xl border border-[#252936] bg-zinc-950 overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1.5 bg-[#101218] border-b border-[#252936] text-[11px] text-zinc-400">
-        <span>{pageCount ? `${pageCount} ${pageCount === 1 ? 'page' : 'pages'}` : 'PDF Preview'}</span>
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.max(75, z - 25))}
-            className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200 font-bold"
-            title="Zoom out"
-          >
-            −
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom(100)}
-            className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-300 font-mono"
-            title="Reset zoom"
-          >
-            {zoom}%
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.min(200, z + 25))}
-            className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200 font-bold"
-            title="Zoom in"
-          >
-            +
-          </button>
+    <div
+      ref={viewerRef}
+      className={
+        expanded
+          ? 'fixed inset-0 z-[70] bg-[#090a0d] flex flex-col'
+          : 'rounded-xl border border-[#252936] bg-zinc-950 overflow-hidden'
+      }
+    >
+      {/* Horní lišta přehrávače not */}
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#101218] border-b border-[#252936] text-[11px] text-zinc-300">
+        <div className="flex items-center gap-2 min-w-0">
+          {expanded && title && (
+            <span className="font-bold text-white truncate max-w-[180px] sm:max-w-[260px]">{title}</span>
+          )}
+          {pageCount > 0 && (
+            <div className="flex items-center gap-1">
+              {pageCount > 1 && (
+                <button
+                  type="button"
+                  onClick={() => jumpToPage(currentPage - pageStep)}
+                  disabled={currentPage <= 1}
+                  className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] disabled:opacity-35 text-zinc-200 font-bold"
+                  title="Previous page (←)"
+                >
+                  ←
+                </button>
+              )}
+              <span className="font-mono text-zinc-400 px-1">
+                {currentPage}/{pageCount}
+              </span>
+              {pageCount > 1 && (
+                <button
+                  type="button"
+                  onClick={() => jumpToPage(currentPage + pageStep)}
+                  disabled={currentPage + pageStep > pageCount && currentPage >= pageCount}
+                  className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] disabled:opacity-35 text-zinc-200 font-bold"
+                  title="Next page (→)"
+                >
+                  →
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Přepínač rozložení ve fullscreenu */}
+        {expanded && (
+          <div className="flex items-center gap-1 bg-[#0c0d10] p-0.5 rounded-lg border border-[#252936]">
+            {[
+              { id: 'fit-page', label: 'Celá strana' },
+              { id: 'two-page', label: '2 strany' },
+              { id: 'fit-width', label: 'Na šířku' },
+            ].map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  setViewMode(m.id);
+                  setZoom(100);
+                }}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                  viewMode === m.id
+                    ? 'bg-amber-500 text-zinc-950'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Zoom + Fullscreen ovládání */}
+        <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(60, z - 20))}
+              className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200 font-bold"
+              title="Zoom out"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom(100)}
+              className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-300 font-mono"
+              title="Reset zoom"
+            >
+              {zoom}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(200, z + 20))}
+              className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200 font-bold"
+              title="Zoom in"
+            >
+              +
+            </button>
+          </div>
+
+          {expanded && canNativeFs && (
+            <button
+              type="button"
+              onClick={toggleNativeFullscreen}
+              className="hidden sm:flex items-center gap-1 px-2 py-1 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200"
+              title="Hide browser bar (F11)"
+            >
+              {isNativeFs ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+              <span>{isNativeFs ? 'Okno' : 'F11'}</span>
+            </button>
+          )}
+
+          {onToggleExpand && (
+            <button
+              type="button"
+              onClick={onToggleExpand}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded font-semibold transition-colors ${
+                expanded
+                  ? 'bg-red-500/20 hover:bg-red-500/30 text-red-300'
+                  : 'bg-amber-500 hover:bg-amber-400 text-zinc-950'
+              }`}
+              title={expanded ? 'Exit Fullscreen (Esc)' : 'Fullscreen Sheet Music'}
+            >
+              {expanded ? (
+                <>
+                  <X size={13} /> Zavřít
+                </>
+              ) : (
+                <>
+                  <Maximize2 size={12} /> Fullscreen
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
-      <div className={`overflow-auto p-2 ${expanded ? 'h-[68vh]' : 'max-h-[460px]'}`}>
+      {/* Plocha se stránkami */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className={`overflow-auto p-3 ${expanded ? 'flex-1' : 'max-h-[460px]'}`}
+      >
         {rendering && (
-          <div className="flex items-center justify-center gap-2 py-6 text-xs text-zinc-400">
+          <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400">
             <Loader2 size={14} className="animate-spin text-amber-400" />
             <span>Rendering PDF{pageCount ? ` (${pageCount} pages)` : ''}...</span>
           </div>
         )}
         {renderError && <p className="text-xs text-red-400 text-center py-4">{renderError}</p>}
-        <div
-          ref={containerRef}
-          className="space-y-3 mx-auto"
-          style={{ width: `${zoom}%`, minWidth: zoom > 100 ? `${zoom}%` : undefined }}
-        />
+        <div ref={containerRef} className={pagesWrapperClass} style={pagesWrapperStyle} />
       </div>
     </div>
   );
