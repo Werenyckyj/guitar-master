@@ -2930,7 +2930,7 @@ function GuidedSessionWizard({ dateKey, songs, metronome, onClose, onComplete, o
 // ============================================================================
 // 8. SONG DETAIL MODAL (WITH 0-5 STAR TIERS & GOOGLE DRIVE PDF SYNC)
 // ============================================================================
-function SongDetailModal({ song, isNew, onSave, onDelete, onClose }) {
+function SongDetailModal({ song, isNew, metronome, onSave, onDelete, onClose }) {
   const [draft, setDraft] = useState(() =>
     song
       ? JSON.parse(JSON.stringify(song))
@@ -3570,6 +3570,7 @@ const handleRemovePdf = async () => {
                     expanded={pdfExpanded}
                     onToggleExpand={() => setPdfExpanded((e) => !e)}
                     title={`${draft.title || 'Sheet Music'} (${activeTier}★)`}
+                    metronome={metronome}
                   />
                 ) : (
                   activePdfSrc && (
@@ -3635,7 +3636,7 @@ function applyPdfCanvasStyle(canvas, { expanded, viewMode, zoom }) {
   }
 }
 
-function PdfCanvasViewer({ blob, expanded, onToggleExpand, title }) {
+function PdfCanvasViewer({ blob, expanded, onToggleExpand, title, metronome }) {
   const viewerRef = useRef(null);
   const scrollRef = useRef(null);
   const containerRef = useRef(null);
@@ -3825,6 +3826,33 @@ function PdfCanvasViewer({ blob, expanded, onToggleExpand, title }) {
       ? { width: `${zoom}%`, minWidth: zoom > 100 ? `${zoom}%` : undefined }
       : undefined;
 
+  const [bpmInput, setBpmInput] = useState(String(metronome?.bpm ?? 80));
+
+    useEffect(() => {
+      if (metronome?.bpm != null) {
+        setBpmInput(String(metronome.bpm));
+      }
+    }, [metronome?.bpm]);
+
+    const commitBpm = () => {
+      if (!metronome) return;
+      const parsed = Number(bpmInput);
+      if (!Number.isNaN(parsed) && parsed >= 40 && parsed <= 240) {
+        metronome.setBpm(parsed);
+      } else {
+        setBpmInput(String(metronome.bpm));
+      }
+    };
+
+    const cycleMeter = () => {
+    if (!metronome?.setTimeSig) return;
+    const meters = ['4/4', '3/4', '2/4', '6/8'];
+    const idx = meters.indexOf(metronome.timeSig);
+    metronome.setTimeSig(meters[(idx + 1) % meters.length]);
+  };
+
+  const meterLabel = metronome?.timeSig || '4/4';
+      
   return (
     <div
       ref={viewerRef}
@@ -3898,8 +3926,63 @@ function PdfCanvasViewer({ blob, expanded, onToggleExpand, title }) {
           </div>
         )}
 
-        {/* Zoom + Fullscreen ovládání */}
-        <div className="flex items-center gap-1.5">
+        {/* Metronom + Zoom + Fullscreen ovládání */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {metronome && (
+            <div className="flex items-center gap-1 bg-[#0c0d10] border border-[#252936] rounded-lg px-1.5 py-0.5">
+              <button
+                type="button"
+                onClick={metronome.toggleMetronome}
+                className={`flex items-center gap-1 px-2 py-0.5 rounded font-semibold transition-colors ${
+                  metronome.isPlaying
+                    ? 'bg-red-500/20 text-red-300 border border-red-500/40'
+                    : 'bg-amber-500 hover:bg-amber-400 text-zinc-950'
+                }`}
+                title={metronome.isPlaying ? 'Stop metronome' : 'Start metronome'}
+              >
+                {metronome.isPlaying ? <Square size={10} className="fill-current" /> : <Play size={10} />}
+                <span className="hidden sm:inline">{metronome.isPlaying ? 'Stop' : 'Metronome'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => metronome.setBpm(metronome.bpm - 5)}
+                className="px-1.5 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200 font-bold"
+                title="-5 BPM"
+              >
+                −
+              </button>
+              <input
+                type="number"
+                min={30}
+                max={260}
+                value={bpmInput}
+                onChange={(e) => setBpmInput(e.target.value)}
+                onBlur={commitBpm}
+                onKeyDown={(e) => e.key === 'Enter' && (e.currentTarget.blur(), commitBpm())}
+                className="w-10 bg-transparent text-center font-mono text-white focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                title="BPM (zadej číslo a potvrď Enterem)"
+              />
+              <button
+                type="button"
+                onClick={() => metronome.setBpm(metronome.bpm + 5)}
+                className="px-1.5 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-zinc-200 font-bold"
+                title="+5 BPM"
+              >
+                +
+              </button>
+
+              <button
+                type="button"
+                onClick={cycleMeter}
+                className="px-2 py-0.5 rounded bg-[#1c202a] hover:bg-[#252936] text-amber-300 font-mono font-semibold"
+                title="Přepnout takt"
+              >
+                {meterLabel}
+              </button>
+            </div>
+          )}
+
           <div className="flex items-center gap-1">
             <button
               type="button"
@@ -4959,15 +5042,33 @@ const handleSaveSong = async (savedSong) => {
                         </span>
                       </div>
 
+                      {song.tiers?.[song.rating]?.label && (
+                        <p className="text-xs font-bold text-zinc-400 line-clamp-2">
+                          {song.tiers[song.rating].label}
+                        </p>
+                      )}
+
                       {song.tiers?.[song.rating]?.notes && (
                         <p className="text-xs text-zinc-400 line-clamp-2">{song.tiers[song.rating].notes}</p>
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between pt-3 border-t border-[#252936] text-xs">
-                      <span className="text-zinc-500">
+                    <div className="flex items-center justify-between gap-2 pt-3 border-t border-[#252936] text-xs">
+                      <span className="text-zinc-500 shrink-0">
                         Last played: <span className="text-zinc-300">{formatRelativeDate(song.lastPlayed)}</span>
                       </span>
+
+                      <div className="flex-1 flex flex-wrap items-center justify-center gap-1 min-w-0">
+                        {(song.tags || []).map((tag) => (
+                          <span
+                            key={tag}
+                            className="px-1.5 py-0.5 rounded bg-[#0c0d10] border border-[#252936] text-zinc-400 text-[10px]"
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+
                       <button
                         type="button"
                         onClick={(e) => {
@@ -4975,7 +5076,7 @@ const handleSaveSong = async (savedSong) => {
                           handleQuickSongPatch(song.id, { lastPlayed: todayKey });
                           showToast(`Logged play for "${song.title}" today!`);
                         }}
-                        className="px-2.5 py-1 rounded-lg bg-[#0c0d10] hover:bg-emerald-500/20 hover:text-emerald-300 border border-[#252936] text-zinc-300 text-[11px] font-medium transition-colors"
+                        className="shrink-0 px-2.5 py-1 rounded-lg bg-[#0c0d10] hover:bg-emerald-500/20 hover:text-emerald-300 border border-[#252936] text-zinc-300 text-[11px] font-medium transition-colors"
                       >
                         Log Play Today
                       </button>
@@ -5500,6 +5601,7 @@ const handleSaveSong = async (savedSong) => {
         <SongDetailModal
           song={editingSong.song}
           isNew={editingSong.isNew}
+          metronome={metronome}
           onSave={handleSaveSong}
           onDelete={handleDeleteSong}
           onClose={() => setEditingSong(null)}
