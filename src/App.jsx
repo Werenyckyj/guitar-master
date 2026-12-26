@@ -1649,7 +1649,12 @@ function MediaRecorderWidget({ onAddMedia }) {
       return;
     }
     try {
-      const audioConstraint = selectedAudioId ? { deviceId: { exact: selectedAudioId } } : true;
+      const audioConstraint = {
+        ...(selectedAudioId ? { deviceId: { exact: selectedAudioId } } : {}),
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      };
       const videoConstraint =
         mode === 'video' ? (selectedVideoId ? { deviceId: { exact: selectedVideoId } } : true) : false;
 
