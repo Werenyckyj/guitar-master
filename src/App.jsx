@@ -3289,14 +3289,6 @@ const handleRemovePdf = async () => {
                       <>
                         {activePdfSrc && (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => setPdfExpanded((e) => !e)}
-                              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1c202a] hover:bg-[#252936] text-xs text-zinc-200"
-                            >
-                              {pdfExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                              {pdfExpanded ? 'Compact' : 'Fullscreen'}
-                            </button>
                             {currentTier.driveFileId && (
                             <a
                               href={`https://drive.google.com/file/d/${currentTier.driveFileId}/view`}
